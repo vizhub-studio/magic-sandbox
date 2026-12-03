@@ -272,13 +272,14 @@ describe("Binary project assets in opaque iframe", () => {
     body: string,
     run: (frame: import("puppeteer").Frame, page: import("puppeteer").Page) => Promise<void>,
     timeout = 1500,
+    runtimeRoutes = false,
   ) {
     const page = await browser.newPage();
     try {
       await page.setContent('<iframe sandbox="allow-scripts"></iframe>');
       const html = magicSandbox(
         { "index.html": "<html><head></head><body>" + body + "</body></html>" },
-        { proxyRoutes: paths, proxyTimeoutMs: timeout },
+        { proxyRoutes: runtimeRoutes ? undefined : paths, proxyTimeoutMs: timeout },
       );
       await page.evaluate((map, srcdoc) => {
         const iframe = document.querySelector("iframe")!;
@@ -521,6 +522,25 @@ describe("Binary project assets in opaque iframe", () => {
         return [loads, aborts, Array.from(new Uint8Array(xhr.response))];
       })).toEqual([1, 1, [2]]);
     });
+  });
+
+  it("resolves runtime-injected media routes and dynamically inserted inert markup", async () => {
+    await withFrame({ "/assets/tone.wav": audioReply() },
+      '<script>window.__magicSandboxProxyRoutes = [{paths:["/assets/*"],media:true}];</script>' +
+      '<audio id="runtime" data-magic-sandbox-src="/assets/tone.wav" preload="metadata"></audio>',
+      async (frame, page) => {
+        await frame.evaluate(() => {
+          document.body.insertAdjacentHTML("beforeend",
+            '<audio id="dynamic" data-magic-sandbox-src="/assets/tone.wav" preload="metadata"></audio>');
+        });
+        await frame.waitForFunction(() =>
+          document.querySelectorAll("audio").length === 2 &&
+          Array.from(document.querySelectorAll("audio")).every(a => a.readyState >= 1));
+        expect(await frame.evaluate(() => Array.from(document.querySelectorAll("audio"))
+          .map(a => a.currentSrc.startsWith("blob:")))).toEqual([true, true]);
+        expect(await page.evaluate(() => (window as unknown as { assetRequests: string[] }).assetRequests))
+          .toEqual(["/assets/tone.wav", "/assets/tone.wav"]);
+      }, 1500, true);
   });
 
   it("only rewrites matching static src attributes; preserves raw text and unrelated attributes", () => {
