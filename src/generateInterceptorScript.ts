@@ -22,7 +22,7 @@ export function generateInterceptorScript(
     // Store file data for interception
     const __filesURI = "${filesString}";
     const __files = JSON.parse(decodeURIComponent(__filesURI));
-    const __fileNames = ${JSON.stringify(fileNames)};
+    const __fileNames = ${JSON.stringify(fileNames).replace(/</g, "\\u003c")};
     let __proxyRoutes = ${proxyConfig} || (window.__magicSandboxProxyRoutes || null);
 
     // If proxy routes were provided via window variable, use them
@@ -56,7 +56,7 @@ export function generateInterceptorScript(
       var status = Number.isInteger(d.status) && d.status >= 200 && d.status <= 599
         ? d.status : (d.error ? 404 : 200);
       var mime = typeof d.mimeType === 'string' &&
-        /^[a-z0-9!#    // Helper: resolve a proxied request via postMessage to parent^_.+-]+\\/[a-z0-9!#    // Helper: resolve a proxied request via postMessage to parent^_.+-]+$/i.test(d.mimeType)
+        /^[a-z0-9!#$&^_.+-]+\\/[a-z0-9!#$&^_.+-]+$/i.test(d.mimeType)
         ? d.mimeType.toLowerCase() : '';
       var binary = d.bytes instanceof ArrayBuffer;
       var hasBytes = Object.prototype.hasOwnProperty.call(d, 'bytes');
@@ -185,6 +185,7 @@ export function generateInterceptorScript(
     const nativeRemove = Element.prototype.removeAttribute;
     const mediaStates = new WeakMap();
     const liveURLs = new Set();
+    let mediaDisposed = false;
     const marker = 'data-magic-sandbox-src';
     function isMedia(element) {
       return element instanceof HTMLMediaElement || element instanceof HTMLSourceElement;
@@ -208,13 +209,13 @@ export function generateInterceptorScript(
       var state = {};
       mediaStates.set(element, state);
       state.pending = __proxyFetch(value, path, 'GET').then(async function(response) {
-        if (mediaStates.get(element) !== state) return;
+        if (mediaDisposed || mediaStates.get(element) !== state) return;
         if (!response.ok) throw new Error('Media proxy failed: ' + response.status);
         var blob = await response.blob();
         if (!/^(audio|video)\\//i.test(blob.type) && blob.type !== 'application/ogg') {
           throw new Error('Unsupported media MIME type');
         }
-        if (mediaStates.get(element) !== state) return;
+        if (mediaDisposed || mediaStates.get(element) !== state) return;
         var url = URL.createObjectURL(blob);
         state.url = url;
         liveURLs.add(url);
@@ -293,6 +294,7 @@ export function generateInterceptorScript(
     mediaObserver.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: [marker] });
     window.addEventListener('pagehide', function(event) {
       if (event.persisted) return;
+      mediaDisposed = true;
       mediaObserver.disconnect();
       liveURLs.forEach(function(url) { URL.revokeObjectURL(url); });
       liveURLs.clear();
