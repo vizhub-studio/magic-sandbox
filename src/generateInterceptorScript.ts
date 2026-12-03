@@ -9,10 +9,12 @@
 export function generateInterceptorScript(
   fileNames: string[],
   filesString: string,
-  proxyRoutes?: { paths: string[] }[],
+  proxyRoutes?: { paths: string[]; media?: boolean }[],
   proxyTimeoutMs?: number,
 ): string {
-  const proxyConfig = proxyRoutes ? JSON.stringify(proxyRoutes) : "null";
+  const proxyConfig = proxyRoutes
+    ? JSON.stringify(proxyRoutes).replace(/</g, "\\u003c")
+    : "null";
   const timeoutVal = proxyTimeoutMs ?? 30000;
 
   return `<script>
@@ -49,6 +51,47 @@ export function generateInterceptorScript(
       return false;
     }
 
+    // Shared response contract: structured-cloned bytes or legacy UTF-8 text.
+    function __proxyResult(url, d) {
+      var status = Number.isInteger(d.status) && d.status >= 200 && d.status <= 599
+        ? d.status : (d.error ? 404 : 200);
+      var mime = typeof d.mimeType === 'string' &&
+        /^[a-z0-9!#    // Helper: resolve a proxied request via postMessage to parent^_.+-]+\\/[a-z0-9!#    // Helper: resolve a proxied request via postMessage to parent^_.+-]+$/i.test(d.mimeType)
+        ? d.mimeType.toLowerCase() : '';
+      var binary = d.bytes instanceof ArrayBuffer;
+      var hasBytes = Object.prototype.hasOwnProperty.call(d, 'bytes');
+      var hasText = typeof d.content === 'string';
+      var error = d.error || status < 200 || status >= 300;
+      if (!error && ((hasBytes && !binary) || (hasBytes && hasText) ||
+          (!binary && !hasText && status !== 204 && status !== 205))) {
+        status = 502;
+        error = 'Invalid proxy response body';
+      }
+      if (error && status >= 200 && status < 300) status = 502;
+      var message = typeof error === 'string' ? error : 'Proxy request failed';
+      var content = hasText ? d.content : '';
+      var body = error ? new ArrayBuffer(0) :
+        (binary ? d.bytes : new TextEncoder().encode(content).buffer);
+      var type = mime || (binary ? 'application/octet-stream' : 'text/plain');
+      function text() {
+        return Promise.resolve(error ? '' : (binary ? new TextDecoder().decode(body) : content));
+      }
+      return {
+        ok: !error, status: status, statusText: error ? (status === 404 ? 'Not Found' : 'Proxy Error') : 'OK',
+        url: url, headers: new Headers(error ? {} : { 'Content-Type': type }),
+        text: text,
+        json: function() {
+          return error ? Promise.reject(new Error(message)) : text().then(JSON.parse);
+        },
+        blob: function() {
+          return error ? Promise.reject(new Error(message)) : Promise.resolve(new Blob([body], { type: type }));
+        },
+        arrayBuffer: function() {
+          return error ? Promise.reject(new Error(message)) : Promise.resolve(body.slice(0));
+        }
+      };
+    }
+
     // Helper: resolve a proxied request via postMessage to parent
     function __proxyFetch(url, normalizedUrl, method) {
       if (String(method || 'GET').toUpperCase() !== 'GET') {
@@ -80,31 +123,7 @@ export function generateInterceptorScript(
           if (event.source === window.parent && event.data && event.data.type === 'proxyResponse' && event.data.requestId === requestId) {
             clearTimeout(timeoutId);
             window.removeEventListener('message', handler);
-            var d = event.data;
-            var status = Number.isInteger(d.status) && d.status >= 200 && d.status <= 599 ? d.status : (d.error ? 404 : 200);
-            if (d.error || status < 200 || status >= 300) {
-              resolve({
-                ok: false, status: status, statusText: status === 404 ? 'Not Found' : 'Proxy Error',
-                url: url,
-                text: function() { return Promise.resolve(''); },
-                json: function() { return Promise.reject(new Error(typeof d.error === 'string' ? d.error : 'Proxy request failed')); },
-                blob: function() { return Promise.reject(new Error(typeof d.error === 'string' ? d.error : 'Proxy request failed')); },
-                arrayBuffer: function() { return Promise.reject(new Error(typeof d.error === 'string' ? d.error : 'Proxy request failed')); },
-              });
-            } else {
-              resolve({
-                ok: true, status: status, statusText: 'OK', url: url,
-                text: function() { return Promise.resolve(d.content); },
-                json: function() { return Promise.resolve(JSON.parse(d.content)); },
-                blob: function() { return Promise.resolve(new Blob([d.content])); },
-                arrayBuffer: function() {
-                  var buf = new ArrayBuffer(d.content.length * 2);
-                  var view = new Uint16Array(buf);
-                  for (var i = 0; i < d.content.length; i++) view[i] = d.content.charCodeAt(i);
-                  return Promise.resolve(buf);
-                },
-              });
-            }
+            resolve(__proxyResult(url, event.data));
           }
         }
         window.addEventListener('message', handler);
@@ -136,6 +155,149 @@ export function generateInterceptorScript(
       return null;
     }
   
+    // Media opt-in is independent of ordinary dataset proxy routes.
+    function __mediaPath(value) {
+      if (typeof value !== 'string' || !value ||
+          value.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
+      var path = __normalizeUrl(value);
+      var routes = __proxyRoutes || window.__magicSandboxProxyRoutes || [];
+      return routes.some(function(route) {
+        return route.media === true && route.paths.some(function(pattern) {
+          return __matchesProxy(path, pattern);
+        });
+      }) ? path : null;
+    }
+
+    // Caller owns URLs returned by this explicit API and must revoke them.
+    window.__magicSandboxResolveAssetURL = async function(path) {
+      var normalized = __normalizeUrl(path);
+      if (typeof path !== 'string' || path.startsWith('//') ||
+          /^[a-z][a-z0-9+.-]*:/i.test(path) || !__findProxyRoute(normalized)) {
+        throw new Error('No matching asset proxy route');
+      }
+      var response = await __proxyFetch(path, normalized, 'GET');
+      if (!response.ok) throw new Error('Asset proxy failed: ' + response.status);
+      return URL.createObjectURL(await response.blob());
+    };
+
+    // Only audio/video and source elements are intercepted; no arbitrary URLs.
+    const nativeSet = Element.prototype.setAttribute;
+    const nativeRemove = Element.prototype.removeAttribute;
+    const mediaStates = new WeakMap();
+    const liveURLs = new Set();
+    const marker = 'data-magic-sandbox-src';
+    function isMedia(element) {
+      return element instanceof HTMLMediaElement || element instanceof HTMLSourceElement;
+    }
+    function clearMedia(element) {
+      var state = mediaStates.get(element);
+      if (state && state.url) {
+        URL.revokeObjectURL(state.url);
+        liveURLs.delete(state.url);
+      }
+      mediaStates.delete(element);
+    }
+    function setMedia(element, value) {
+      var path = __mediaPath(value);
+      clearMedia(element);
+      if (!path) {
+        nativeSet.call(element, 'src', value);
+        return;
+      }
+      nativeRemove.call(element, 'src');
+      var state = {};
+      mediaStates.set(element, state);
+      state.pending = __proxyFetch(value, path, 'GET').then(async function(response) {
+        if (mediaStates.get(element) !== state) return;
+        if (!response.ok) throw new Error('Media proxy failed: ' + response.status);
+        var blob = await response.blob();
+        if (!/^(audio|video)\\//i.test(blob.type) && blob.type !== 'application/ogg') {
+          throw new Error('Unsupported media MIME type');
+        }
+        if (mediaStates.get(element) !== state) return;
+        var url = URL.createObjectURL(blob);
+        state.url = url;
+        liveURLs.add(url);
+        nativeSet.call(element, 'src', url);
+        if (element instanceof HTMLSourceElement &&
+            element.parentElement instanceof HTMLMediaElement) element.parentElement.load();
+      }).catch(function() {
+        if (mediaStates.get(element) === state) {
+          state.failed = true;
+          element.dispatchEvent(new Event('error'));
+        }
+      });
+    }
+    Element.prototype.setAttribute = function(name, value) {
+      if (isMedia(this) && String(name).toLowerCase() === 'src') {
+        nativeRemove.call(this, marker);
+        setMedia(this, String(value));
+      } else nativeSet.call(this, name, value);
+    };
+    Element.prototype.removeAttribute = function(name) {
+      if (isMedia(this) && String(name).toLowerCase() === 'src') {
+        nativeRemove.call(this, marker);
+        clearMedia(this);
+      }
+      nativeRemove.call(this, name);
+    };
+    [HTMLMediaElement.prototype, HTMLSourceElement.prototype].forEach(function(proto) {
+      var descriptor = Object.getOwnPropertyDescriptor(proto, 'src');
+      if (!descriptor || !descriptor.configurable) return;
+      Object.defineProperty(proto, 'src', {
+        configurable: true, enumerable: descriptor.enumerable, get: descriptor.get,
+        set: function(value) {
+          nativeRemove.call(this, marker);
+          setMedia(this, String(value));
+        }
+      });
+    });
+    const NativeAudio = window.Audio;
+    window.Audio = function Audio(src) {
+      var audio = new NativeAudio();
+      if (arguments.length) audio.src = src;
+      return audio;
+    };
+    window.Audio.prototype = NativeAudio.prototype;
+    const nativePlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function() {
+      var element = this;
+      var state = mediaStates.get(element);
+      if (!state || !state.pending || state.url) return nativePlay.call(element);
+      return state.pending.then(function() {
+        if (mediaStates.get(element) !== state || !state.url) {
+          throw new DOMException('Media source unavailable or replaced', 'AbortError');
+        }
+        return nativePlay.call(element);
+      });
+    };
+    function hydrateMedia(element) {
+      if (!isMedia(element) || !element.hasAttribute(marker)) return;
+      var value = element.getAttribute(marker);
+      nativeRemove.call(element, marker);
+      setMedia(element, value);
+    }
+    // The HTML generator makes matching static src attributes inert before parsing.
+    // Explicit data-magic-sandbox-src also supports routes injected at runtime.
+    function scanMedia(node) {
+      if (node.nodeType !== 1) return;
+      hydrateMedia(node);
+      node.querySelectorAll('audio[' + marker + '],video[' + marker + '],source[' + marker + ']').forEach(hydrateMedia);
+    }
+    const mediaObserver = new MutationObserver(function(records) {
+      records.forEach(function(record) {
+        if (record.type === 'attributes') hydrateMedia(record.target);
+        else record.addedNodes.forEach(scanMedia);
+      });
+    });
+    mediaObserver.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: [marker] });
+    window.addEventListener('pagehide', function(event) {
+      if (event.persisted) return;
+      mediaObserver.disconnect();
+      liveURLs.forEach(function(url) { URL.revokeObjectURL(url); });
+      liveURLs.clear();
+    });
+
     // Override XMLHttpRequest
     const OriginalXHR = window.XMLHttpRequest;
     window.XMLHttpRequest = function() {
@@ -145,6 +307,10 @@ export function generateInterceptorScript(
   
     // Override open method to intercept file requests
     window.XMLHttpRequest.prototype.open = function(method, url, async, user, password) {
+      this.proxyGeneration = (this.proxyGeneration || 0) + 1;
+      this.proxyPath = null;
+      this.file = null;
+      this.proxyHeaders = null;
       const normalizedUrl = __normalizeUrl(url);
       
       const proxyRoute = __findProxyRoute(normalizedUrl);
@@ -184,14 +350,26 @@ export function generateInterceptorScript(
     };
     
     window.XMLHttpRequest.prototype.abort = function() {
+      if (this.proxyPath) {
+        this.proxyGeneration++;
+        this.readyState = 0;
+        this.status = 0;
+        if (this.onabort) this.onabort();
+        return;
+      }
       return this.xhr.abort();
     };
     
     window.XMLHttpRequest.prototype.getAllResponseHeaders = function() {
+      if (this.proxyPath) {
+        var type = this.proxyHeaders && this.proxyHeaders.get('content-type');
+        return type ? 'content-type: ' + type + '\\r\\n' : '';
+      }
       return this.xhr.getAllResponseHeaders();
     };
     
     window.XMLHttpRequest.prototype.getResponseHeader = function(header) {
+      if (this.proxyPath) return this.proxyHeaders ? this.proxyHeaders.get(header) : null;
       return this.xhr.getResponseHeader(header);
     };
     
@@ -204,15 +382,30 @@ export function generateInterceptorScript(
       
       // Handle proxy routes via postMessage
       if (that.proxyPath) {
-        __proxyFetch(null, that.proxyPath, that.proxyMethod).then(function(response) {
-          response.text().then(function(text) {
-            that.readyState = 4;
-            that.status = response.status;
-            that.statusText = response.statusText;
-            that.responseText = text;
-            if (that.onreadystatechange) that.onreadystatechange();
-            if (that.onload) that.onload();
-          });
+        const generation = that.proxyGeneration;
+        __proxyFetch(null, that.proxyPath, that.proxyMethod).then(async function(response) {
+          const type = that.responseType || '';
+          let value = null;
+          let text = '';
+          if (response.ok) {
+            if (type === 'arraybuffer') value = await response.arrayBuffer();
+            else if (type === 'blob') value = await response.blob();
+            else if (type === 'json') {
+              try { value = await response.json(); } catch (_) { value = null; }
+            } else {
+              text = await response.text();
+              value = text;
+            }
+          }
+          if (that.proxyGeneration !== generation) return;
+          that.readyState = 4;
+          that.status = response.status;
+          that.statusText = response.statusText;
+          that.proxyHeaders = response.headers || null;
+          that.response = value;
+          that.responseText = text;
+          if (that.onreadystatechange) that.onreadystatechange();
+          if (that.onload) that.onload();
         });
         return;
       }
@@ -291,6 +484,8 @@ export function generateInterceptorScript(
       
       if (input instanceof Request) {
         url = input.url;
+      } else if (input instanceof URL) {
+        url = input.href;
       }
       
       const normalizedUrl = __normalizeUrl(url);
