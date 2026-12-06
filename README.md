@@ -108,6 +108,8 @@ magic-sandbox supports **proxy routes** — a mechanism to forward file requests
 interface ProxyRoute {
   /** File path patterns that should be proxied (e.g., "/data/*", "data.csv") */
   paths: string[];
+  /** Opt-in audio/video source resolution for matching virtual paths. */
+  media?: boolean;
 }
 ```
 
@@ -177,7 +179,9 @@ The parent must respond with a message of this shape:
 interface ProxyResponse {
   type: "proxyResponse";
   requestId: string; // Echoes the original requestId
-  content?: string; // The file contents (on success)
+  content?: string; // Legacy UTF-8 text contents (on success)
+  bytes?: ArrayBuffer; // Binary contents, mutually exclusive with content
+  mimeType?: string; // MIME type, e.g. audio/mpeg
   status?: number; // Optional HTTP status (200–599); defaults to 200, or 404 when error is set
   error?: string; // Error message (on failure)
 }
@@ -239,3 +243,105 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 ## License
 
 MIT
+
+
+## Shared binary and media assets
+
+The proxy protocol accepts either legacy text in `content` or an exact
+structured-cloned `ArrayBuffer` in `bytes`. Send one body representation, not
+both. A zero-length buffer is valid. Supply `mimeType` (e.g. `audio/mpeg`);
+unknown binary MIME defaults to `application/octet-stream`. Invalid or
+ambiguous success bodies fail with 502. The proxy remains GET-only.
+Proxy `arrayBuffer()` now returns UTF-8 bytes for legacy text, rather than
+UTF-16 code units; `text()` and `json()` preserve their existing text semantics.
+XHR supports `arraybuffer`, `blob`, `json` and text response types for
+proxied requests. This is not a full native Fetch/XHR implementation: streaming,
+Range, progress, synchronous proxy XHR and transport cancellation are not supported.
+
+Configure a media route:
+
+```ts
+const html = magicSandbox(files, {
+  proxyRoutes: [{ paths: ["/assets/*"], media: true }],
+});
+```
+
+In the host, validate both the registered iframe window and its expected origin
+before responding, then authorize the asset path for that specific sandbox.
+The host, not this library, enforces asset ownership and visibility.
+
+```ts
+const frame = document.querySelector("iframe")!;
+window.addEventListener("message", async (event) => {
+  // This example assumes an opaque-origin iframe (sandbox="allow-scripts").
+  if (event.source !== frame.contentWindow || event.origin !== "null") return;
+  if (event.data?.type !== "proxyRequest" || event.data.method !== "GET") return;
+  const { path, requestId } = event.data;
+  // Application-specific: validate path and access, return the authorized file.
+  try {
+    const file = await getAuthorizedAssetForFrame(path);
+    const bytes = await file.arrayBuffer();
+    frame.contentWindow?.postMessage(
+      { type: "proxyResponse", requestId, bytes, mimeType: file.type },
+      "*",
+      [bytes],
+    );
+  } catch {
+    frame.contentWindow?.postMessage(
+      { type: "proxyResponse", requestId, status: 404, error: "Asset unavailable" },
+      "*",
+    );
+  }
+});
+```
+
+In the sandbox, ordinary Fetch and Web Audio work:
+
+```js
+const response = await fetch("/assets/audio/letter-a.mp3");
+if (!response.ok) throw new Error("Asset unavailable");
+const buffer = await response.arrayBuffer();
+const context = new AudioContext();
+const decoded = await context.decodeAudioData(buffer);
+```
+
+For audio/video, media-enabled routes resolve matching literal `src`
+attributes in initial HTML, dynamic `.src` assignments,
+`setAttribute("src", ...)`, and `new Audio(path)` to Blob URLs:
+
+```html
+<audio controls preload="metadata" src="/assets/audio/letter-a.mp3"></audio>
+<audio controls><source src="/assets/audio/letter-a.mp3" type="audio/mpeg"></audio>
+```
+
+```js
+const audio = new Audio("/assets/audio/letter-a.mp3");
+button.onclick = () => audio.play();
+```
+
+For routes injected at runtime, or markup created with `innerHTML`, use
+`data-magic-sandbox-src` rather than a literal `src` to prevent an early native
+network request. Static rewriting is for ordinary literal HTML media attributes,
+not a general HTML parser. Media loading is asynchronous; preload before a
+user gesture to avoid browser autoplay restrictions. Playback codecs are
+browser-dependent. Only audio/video MIME types (and application/ogg) are accepted
+for automatic media sources. Unmatched and external URLs retain native behavior.
+Object URLs managed by the media interceptor are revoked on source replacement,
+source removal, or page teardown; detached audio elements can still play.
+The whole asset is buffered in the iframe; use bounded assets, not large streaming
+media. The embedder should limit file sizes and permit the appropriate
+`blob:` media sources in its CSP.
+
+For other asset types, use the explicit helper to resolve a matching proxy path
+to a caller-owned Blob URL, then revoke it when no longer needed:
+
+```js
+const url = await window.__magicSandboxResolveAssetURL("/assets/image.png");
+image.src = url;
+// When the image is no longer needed:
+URL.revokeObjectURL(url);
+```
+
+CSS URL rewriting, arbitrary resource interception, HTTP range streaming,
+binary local file bundling, and VizHub project upload/storage are not provided
+by this PR. They belong to subsequent integration work.
