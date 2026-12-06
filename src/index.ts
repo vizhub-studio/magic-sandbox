@@ -2,6 +2,8 @@ import type { FileCollection } from "@vizhub/viz-types";
 import { fixProtocollessUrls } from "./fixProtocollessUrls.js";
 import { generateInterceptorScript } from "./generateInterceptorScript.js";
 
+export type { FileCollection } from "@vizhub/viz-types";
+
 /**
  * A proxy route tells magic-sandbox to forward matching file requests
  * to the parent window via postMessage instead of serving inlined content.
@@ -38,48 +40,66 @@ function escapeRegExp(str: string): string {
  * text elements and quoted attributes of unrelated elements.
  */
 function rewriteMediaSources(html: string, routes: ProxyRoute[]): string {
-  const patterns = routes.filter((route) => route.media).flatMap((route) => route.paths);
+  const patterns = routes
+    .filter((route) => route.media)
+    .flatMap((route) => route.paths);
   if (!patterns.length) return html;
   const matches = (value: string) => {
-    if (!value || value.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(value)) return false;
+    if (!value || value.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(value))
+      return false;
     const path = value.startsWith("./") ? value.slice(2) : value;
-    return patterns.some((pattern) =>
-      path === pattern ||
-      (pattern.endsWith("/*") && path.startsWith(pattern.slice(0, -1))) ||
-      (pattern.startsWith("*") && path.endsWith(pattern.slice(1))),
+    return patterns.some(
+      (pattern) =>
+        path === pattern ||
+        (pattern.endsWith("/*") && path.startsWith(pattern.slice(0, -1))) ||
+        (pattern.startsWith("*") && path.endsWith(pattern.slice(1))),
     );
   };
   let rawTag = "";
   // Tokenize tags with quote-aware attribute boundaries; do not inspect raw text.
-  return html.replace(/<!--[\s\S]*?(?:-->|$)|<(?:[^<>"']|"[^"]*"|'[^']*')+>/g, (tag) => {
-    const name = /^<(\/?)([a-z][\w:-]*)\b/i.exec(tag);
-    if (!name) return tag;
-    const closing = !!name[1];
-    const kind = name[2].toLowerCase();
-    if (rawTag) {
-      if (closing && kind === rawTag) rawTag = "";
-      return tag;
-    }
-    if (!closing && /^(script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)$/.test(kind)) {
-      rawTag = kind;
-      return tag;
-    }
-    if (closing || !/^(audio|video|source)$/.test(kind)) return tag;
-    // Parse complete attributes rather than matching src inside quoted values.
-    const head = name[0];
-    const tail = tag.slice(head.length);
-    let seen = false;
-    return head + tail.replace(/(\s+)([^\s=/>]+)(\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g,
-      (attribute, space: string, key: string, assignment?: string) => {
-        if (key.toLowerCase() !== "src" || seen) return attribute;
-        seen = true;
-        if (!assignment) return attribute;
-        const raw = assignment.replace(/^\s*=\s*/, "");
-        const value = /^["']/.test(raw) ? raw.slice(1, -1) : raw;
-        return matches(value) ? space + "data-magic-sandbox-src" + assignment : attribute;
-      },
-    );
-  });
+  return html.replace(
+    /<!--[\s\S]*?(?:-->|$)|<(?:[^<>"']|"[^"]*"|'[^']*')+>/g,
+    (tag) => {
+      const name = /^<(\/?)([a-z][\w:-]*)\b/i.exec(tag);
+      if (!name) return tag;
+      const closing = !!name[1];
+      const kind = name[2].toLowerCase();
+      if (rawTag) {
+        if (closing && kind === rawTag) rawTag = "";
+        return tag;
+      }
+      if (
+        !closing &&
+        /^(script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)$/.test(
+          kind,
+        )
+      ) {
+        rawTag = kind;
+        return tag;
+      }
+      if (closing || !/^(audio|video|source)$/.test(kind)) return tag;
+      // Parse complete attributes rather than matching src inside quoted values.
+      const head = name[0];
+      const tail = tag.slice(head.length);
+      let seen = false;
+      return (
+        head +
+        tail.replace(
+          /(\s+)([^\s=/>]+)(\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/g,
+          (attribute, space: string, key: string, assignment?: string) => {
+            if (key.toLowerCase() !== "src" || seen) return attribute;
+            seen = true;
+            if (!assignment) return attribute;
+            const raw = assignment.replace(/^\s*=\s*/, "");
+            const value = /^["']/.test(raw) ? raw.slice(1, -1) : raw;
+            return matches(value)
+              ? space + "data-magic-sandbox-src" + assignment
+              : attribute;
+          },
+        )
+      );
+    },
+  );
 }
 
 /**
