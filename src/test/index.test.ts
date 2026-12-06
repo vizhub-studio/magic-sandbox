@@ -230,7 +230,6 @@ describe("Proxy HTTP semantics", () => {
   });
 });
 
-
 describe("Binary project assets in opaque iframe", () => {
   type AssetReply = {
     bytes?: number[];
@@ -270,7 +269,10 @@ describe("Binary project assets in opaque iframe", () => {
   async function withFrame(
     replies: Record<string, AssetReply>,
     body: string,
-    run: (frame: import("puppeteer").Frame, page: import("puppeteer").Page) => Promise<void>,
+    run: (
+      frame: import("puppeteer").Frame,
+      page: import("puppeteer").Page,
+    ) => Promise<void>,
     timeout = 1500,
     runtimeRoutes = false,
   ) {
@@ -279,35 +281,55 @@ describe("Binary project assets in opaque iframe", () => {
       await page.setContent('<iframe sandbox="allow-scripts"></iframe>');
       const html = magicSandbox(
         { "index.html": "<html><head></head><body>" + body + "</body></html>" },
-        { proxyRoutes: runtimeRoutes ? undefined : paths, proxyTimeoutMs: timeout },
+        {
+          proxyRoutes: runtimeRoutes ? undefined : paths,
+          proxyTimeoutMs: timeout,
+        },
       );
-      await page.evaluate((map, srcdoc) => {
-        const iframe = document.querySelector("iframe")!;
-        const requests: string[] = [];
-        Object.assign(window, { assetRequests: requests });
-        window.addEventListener("message", (event) => {
-          if (event.source !== iframe.contentWindow || event.origin !== "null" ||
-              event.data?.type !== "proxyRequest") return;
-          const { requestId, path } = event.data;
-          requests.push(path);
-          if (!Object.prototype.hasOwnProperty.call(map, path)) return;
-          const { bytes, malformed, delay, ...rest } = map[path];
-          const payload = {
-            type: "proxyResponse",
-            requestId,
-            ...rest,
-            ...(malformed ? { bytes: "not an ArrayBuffer" } :
-              bytes !== undefined ? { bytes: Uint8Array.from(bytes).buffer } : {}),
-          };
-          setTimeout(() => iframe.contentWindow?.postMessage(payload, "*"), delay ?? 0);
-        });
-        iframe.srcdoc = srcdoc;
-      }, replies, html);
+      await page.evaluate(
+        (map, srcdoc) => {
+          const iframe = document.querySelector("iframe")!;
+          const requests: string[] = [];
+          Object.assign(window, { assetRequests: requests });
+          window.addEventListener("message", (event) => {
+            if (
+              event.source !== iframe.contentWindow ||
+              event.origin !== "null" ||
+              event.data?.type !== "proxyRequest"
+            )
+              return;
+            const { requestId, path } = event.data;
+            requests.push(path);
+            if (!Object.prototype.hasOwnProperty.call(map, path)) return;
+            const { bytes, malformed, delay, ...rest } = map[path];
+            const payload = {
+              type: "proxyResponse",
+              requestId,
+              ...rest,
+              ...(malformed
+                ? { bytes: "not an ArrayBuffer" }
+                : bytes !== undefined
+                  ? { bytes: Uint8Array.from(bytes).buffer }
+                  : {}),
+            };
+            setTimeout(
+              () => iframe.contentWindow?.postMessage(payload, "*"),
+              delay ?? 0,
+            );
+          });
+          iframe.srcdoc = srcdoc;
+        },
+        replies,
+        html,
+      );
       const handle = await page.$("iframe");
       const frame = await handle?.contentFrame();
       if (!frame) throw new Error("Missing test frame");
-      await frame.waitForFunction(() =>
-        "__magicSandboxResolveAssetURL" in window && document.readyState !== "loading");
+      await frame.waitForFunction(
+        () =>
+          "__magicSandboxResolveAssetURL" in window &&
+          document.readyState !== "loading",
+      );
       await run(frame, page);
     } finally {
       await page.close();
@@ -316,104 +338,175 @@ describe("Binary project assets in opaque iframe", () => {
 
   it("preserves every byte, MIME and independent reads across fetch and Blob", async () => {
     const bytes = [0, 1, 127, 128, 255, 0, 42];
-    await withFrame({ "/assets/sample.mp3": { bytes, mimeType: "audio/mpeg" } }, "", async (frame) => {
-      const result = await frame.evaluate(async () => {
-        const r = await fetch("/assets/sample.mp3");
-        const first = new Uint8Array(await r.arrayBuffer());
-        first[0] = 99;
-        const blob = await r.blob();
-        return {
-          ok: r.ok, status: r.status, header: r.headers.get("content-type"),
-          bytes: Array.from(new Uint8Array(await r.arrayBuffer())),
-          blobBytes: Array.from(new Uint8Array(await blob.arrayBuffer())),
-          blobType: blob.type,
-        };
-      });
-      expect(result).toEqual({ ok: true, status: 200, header: "audio/mpeg",
-        bytes, blobBytes: bytes, blobType: "audio/mpeg" });
-    });
+    await withFrame(
+      { "/assets/sample.mp3": { bytes, mimeType: "audio/mpeg" } },
+      "",
+      async (frame) => {
+        const result = await frame.evaluate(async () => {
+          const r = await fetch("/assets/sample.mp3");
+          const first = new Uint8Array(await r.arrayBuffer());
+          first[0] = 99;
+          const blob = await r.blob();
+          return {
+            ok: r.ok,
+            status: r.status,
+            header: r.headers.get("content-type"),
+            bytes: Array.from(new Uint8Array(await r.arrayBuffer())),
+            blobBytes: Array.from(new Uint8Array(await blob.arrayBuffer())),
+            blobType: blob.type,
+          };
+        });
+        expect(result).toEqual({
+          ok: true,
+          status: 200,
+          header: "audio/mpeg",
+          bytes,
+          blobBytes: bytes,
+          blobType: "audio/mpeg",
+        });
+      },
+    );
   });
 
   it("retains legacy Unicode text and JSON, with UTF-8 binary views", async () => {
     const content = '{"name":"café 🎵"}';
     await withFrame({ "/data/text.json": { content } }, "", async (frame) => {
-      expect(await frame.evaluate(async () => {
-        const r = await fetch("/data/text.json");
-        return [await r.text(), (await r.json()).name,
-          new TextDecoder().decode(await r.arrayBuffer())];
-      })).toEqual([content, "café 🎵", content]);
+      expect(
+        await frame.evaluate(async () => {
+          const r = await fetch("/data/text.json");
+          return [
+            await r.text(),
+            (await r.json()).name,
+            new TextDecoder().decode(await r.arrayBuffer()),
+          ];
+        }),
+      ).toEqual([content, "café 🎵", content]);
     });
   });
 
   it("supports empty binary bodies and rejects ambiguous or malformed replies", async () => {
-    await withFrame({
-      "/assets/empty": { bytes: [] },
-      "/assets/bad": { malformed: true },
-      "/assets/ambiguous": { bytes: [1], content: "text" },
-      "/assets/no-body": {},
-      "/assets/error": { status: 403, error: "Denied" },
-    }, "", async (frame) => {
-      expect(await frame.evaluate(async () => {
-        const empty = await fetch("/assets/empty");
-        const errors = await Promise.all(["bad", "ambiguous", "no-body", "error"].map(async (name) => {
-          const response = await fetch("/assets/" + name);
-          const rejected = await response.arrayBuffer().then(() => false, () => true);
-          return [response.status, response.ok, rejected];
-        }));
-        return [(await empty.arrayBuffer()).byteLength, errors];
-      })).toEqual([0, [[502, false, true], [502, false, true], [502, false, true], [403, false, true]]]);
-    });
+    await withFrame(
+      {
+        "/assets/empty": { bytes: [] },
+        "/assets/bad": { malformed: true },
+        "/assets/ambiguous": { bytes: [1], content: "text" },
+        "/assets/no-body": {},
+        "/assets/error": { status: 403, error: "Denied" },
+      },
+      "",
+      async (frame) => {
+        expect(
+          await frame.evaluate(async () => {
+            const empty = await fetch("/assets/empty");
+            const errors = await Promise.all(
+              ["bad", "ambiguous", "no-body", "error"].map(async (name) => {
+                const response = await fetch("/assets/" + name);
+                const rejected = await response.arrayBuffer().then(
+                  () => false,
+                  () => true,
+                );
+                return [response.status, response.ok, rejected];
+              }),
+            );
+            return [(await empty.arrayBuffer()).byteLength, errors];
+          }),
+        ).toEqual([
+          0,
+          [
+            [502, false, true],
+            [502, false, true],
+            [502, false, true],
+            [403, false, true],
+          ],
+        ]);
+      },
+    );
   });
 
   it("handles proxied XHR arraybuffer, blob, JSON and text with content type", async () => {
-    await withFrame({
-      "/assets/bytes": { bytes: [0, 255, 7], mimeType: "audio/mpeg" },
-      "/data/json": { content: '{"ok":true}', mimeType: "application/json" },
-    }, "", async (frame) => {
-      expect(await frame.evaluate(async () => {
-        const load = (path: string, type: XMLHttpRequestResponseType) =>
-          new Promise<XMLHttpRequest>((resolve) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open("GET", path);
-            xhr.responseType = type;
-            xhr.onload = () => resolve(xhr);
-            xhr.send();
-          });
-        const a = await load("/assets/bytes", "arraybuffer");
-        const b = await load("/assets/bytes", "blob");
-        const j = await load("/data/json", "json");
-        const t = await load("/data/json", "text");
-        return [Array.from(new Uint8Array(a.response)), a.status, a.readyState,
-          a.getResponseHeader("Content-Type"), b.response.type,
-          Array.from(new Uint8Array(await b.response.arrayBuffer())),
-          j.response, t.responseText, t.response];
-      })).toEqual([[0, 255, 7], 200, 4, "audio/mpeg", "audio/mpeg",
-        [0, 255, 7], { ok: true }, '{"ok":true}', '{"ok":true}']);
-    });
+    await withFrame(
+      {
+        "/assets/bytes": { bytes: [0, 255, 7], mimeType: "audio/mpeg" },
+        "/data/json": { content: '{"ok":true}', mimeType: "application/json" },
+      },
+      "",
+      async (frame) => {
+        expect(
+          await frame.evaluate(async () => {
+            const load = (path: string, type: XMLHttpRequestResponseType) =>
+              new Promise<XMLHttpRequest>((resolve) => {
+                const xhr = new XMLHttpRequest();
+                xhr.open("GET", path);
+                xhr.responseType = type;
+                xhr.onload = () => resolve(xhr);
+                xhr.send();
+              });
+            const a = await load("/assets/bytes", "arraybuffer");
+            const b = await load("/assets/bytes", "blob");
+            const j = await load("/data/json", "json");
+            const t = await load("/data/json", "text");
+            return [
+              Array.from(new Uint8Array(a.response)),
+              a.status,
+              a.readyState,
+              a.getResponseHeader("Content-Type"),
+              b.response.type,
+              Array.from(new Uint8Array(await b.response.arrayBuffer())),
+              j.response,
+              t.responseText,
+              t.response,
+            ];
+          }),
+        ).toEqual([
+          [0, 255, 7],
+          200,
+          4,
+          "audio/mpeg",
+          "audio/mpeg",
+          [0, 255, 7],
+          { ok: true },
+          '{"ok":true}',
+          '{"ok":true}',
+        ]);
+      },
+    );
   });
 
   it("provides an explicit revocable asset URL and decodes WAV through Web Audio", async () => {
     await withFrame({ "/assets/tone.wav": audioReply() }, "", async (frame) => {
-      expect(await frame.evaluate(async () => {
-        const resolve = (window as unknown as {
-          __magicSandboxResolveAssetURL: (path: string) => Promise<string>;
-        }).__magicSandboxResolveAssetURL;
-        const url = await resolve("/assets/tone.wav");
-        const bytes = await (await fetch(url)).arrayBuffer();
-        const context = new AudioContext();
-        const decoded = await context.decodeAudioData(bytes);
-        await context.close();
-        URL.revokeObjectURL(url);
-        const revoked = await fetch(url).then(() => false, () => true);
-        return [url.startsWith("blob:"), decoded.numberOfChannels, Math.round(decoded.duration), revoked];
-      })).toEqual([true, 1, 1, true]);
+      expect(
+        await frame.evaluate(async () => {
+          const resolve = (
+            window as unknown as {
+              __magicSandboxResolveAssetURL: (path: string) => Promise<string>;
+            }
+          ).__magicSandboxResolveAssetURL;
+          const url = await resolve("/assets/tone.wav");
+          const bytes = await (await fetch(url)).arrayBuffer();
+          const context = new AudioContext();
+          const decoded = await context.decodeAudioData(bytes);
+          await context.close();
+          URL.revokeObjectURL(url);
+          const revoked = await fetch(url).then(
+            () => false,
+            () => true,
+          );
+          return [
+            url.startsWith("blob:"),
+            decoded.numberOfChannels,
+            Math.round(decoded.duration),
+            revoked,
+          ];
+        }),
+      ).toEqual([true, 1, 1, true]);
     });
   });
 
   it("loads literal audio, source children, new Audio(), src assignment and setAttribute", async () => {
-    await withFrame({ "/assets/tone.wav": audioReply() },
+    await withFrame(
+      { "/assets/tone.wav": audioReply() },
       '<audio id="static" preload="metadata" src="/assets/tone.wav"></audio>' +
-      '<audio id="nested" preload="metadata"><source src="/assets/tone.wav" type="audio/wav"></audio>',
+        '<audio id="nested" preload="metadata"><source src="/assets/tone.wav" type="audio/wav"></audio>',
       async (frame, page) => {
         await frame.evaluate(() => {
           const a = new Audio("/assets/tone.wav");
@@ -428,134 +521,228 @@ describe("Binary project assets in opaque iframe", () => {
           c.setAttribute("src", "/assets/tone.wav");
           document.body.append(c);
         });
-        await frame.waitForFunction(() =>
-          document.querySelectorAll("audio").length === 5 &&
-          Array.from(document.querySelectorAll("audio")).every(a => a.readyState >= 1));
-        expect(await frame.evaluate(() => Array.from(document.querySelectorAll("audio")).map(
-          a => [a.currentSrc.startsWith("blob:"), Math.round(a.duration)]))).toEqual(
-          Array.from({ length: 5 }, () => [true, 1]));
-        expect(await page.evaluate(() => (window as unknown as { assetRequests: string[] }).assetRequests))
-          .toEqual(Array(5).fill("/assets/tone.wav"));
-      });
+        await frame.waitForFunction(
+          () =>
+            document.querySelectorAll("audio").length === 5 &&
+            Array.from(document.querySelectorAll("audio")).every(
+              (a) => a.readyState >= 1,
+            ),
+        );
+        expect(
+          await frame.evaluate(() =>
+            Array.from(document.querySelectorAll("audio")).map((a) => [
+              a.currentSrc.startsWith("blob:"),
+              Math.round(a.duration),
+            ]),
+          ),
+        ).toEqual(Array.from({ length: 5 }, () => [true, 1]));
+        expect(
+          await page.evaluate(
+            () =>
+              (window as unknown as { assetRequests: string[] }).assetRequests,
+          ),
+        ).toEqual(Array(5).fill("/assets/tone.wav"));
+      },
+    );
   });
 
   it("rejects stale media responses and revokes the previous object URL on replacement", async () => {
-    await withFrame({
-      "/assets/slow.wav": { ...audioReply(), delay: 200 },
-      "/assets/fast.wav": audioReply(),
-    }, "", async (frame) => {
-      const result = await frame.evaluate(async () => {
-        const audio = new Audio("/assets/slow.wav");
-        audio.src = "/assets/fast.wav";
-        await new Promise<void>((resolve, reject) => {
-          audio.onloadedmetadata = () => resolve();
-          audio.onerror = () => reject(new Error("Media load failed"));
+    await withFrame(
+      {
+        "/assets/slow.wav": { ...audioReply(), delay: 200 },
+        "/assets/fast.wav": audioReply(),
+      },
+      "",
+      async (frame) => {
+        const result = await frame.evaluate(async () => {
+          const audio = new Audio("/assets/slow.wav");
+          audio.src = "/assets/fast.wav";
+          await new Promise<void>((resolve, reject) => {
+            audio.onloadedmetadata = () => resolve();
+            audio.onerror = () => reject(new Error("Media load failed"));
+          });
+          const url = audio.src;
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          const same = audio.src === url;
+          audio.removeAttribute("src");
+          return [
+            same,
+            audio.hasAttribute("src"),
+            await fetch(url).then(
+              () => false,
+              () => true,
+            ),
+          ];
         });
-        const url = audio.src;
-        await new Promise(resolve => setTimeout(resolve, 300));
-        const same = audio.src === url;
-        audio.removeAttribute("src");
-        return [same, audio.hasAttribute("src"), await fetch(url).then(() => false, () => true)];
-      });
-      expect(result).toEqual([true, false, true]);
-    });
+        expect(result).toEqual([true, false, true]);
+      },
+    );
   });
 
   it("reports failed and non-media MIME loads without assigning a native source", async () => {
-    await withFrame({
-      "/assets/bad.wav": { bytes: [1, 2], mimeType: "text/html" },
-      "/assets/missing.wav": { status: 404 },
-    }, "", async (frame) => {
-      expect(await frame.evaluate(async () => {
-        return Promise.all(["bad", "missing"].map(name => new Promise<boolean>(resolve => {
-          const audio = new Audio();
-          audio.onerror = () => resolve(!audio.hasAttribute("src"));
-          audio.src = "/assets/" + name + ".wav";
-        })));
-      })).toEqual([true, true]);
-    });
+    await withFrame(
+      {
+        "/assets/bad.wav": { bytes: [1, 2], mimeType: "text/html" },
+        "/assets/missing.wav": { status: 404 },
+      },
+      "",
+      async (frame) => {
+        expect(
+          await frame.evaluate(async () => {
+            return Promise.all(
+              ["bad", "missing"].map(
+                (name) =>
+                  new Promise<boolean>((resolve) => {
+                    const audio = new Audio();
+                    audio.onerror = () => resolve(!audio.hasAttribute("src"));
+                    audio.src = "/assets/" + name + ".wav";
+                  }),
+              ),
+            );
+          }),
+        ).toEqual([true, true]);
+      },
+    );
   });
 
   it("does not dispatch external, nonmatching or non-GET media requests", async () => {
     await withFrame({}, "", async (frame, page) => {
-      expect(await frame.evaluate(async () => {
-        const audio = new Audio("https://example.invalid/assets/tone.wav");
-        const data = new Audio("data:audio/wav;base64,");
-        const ordinary = new Audio("/other/tone.wav");
-        const r = await fetch("/assets/tone.wav", { method: "POST" });
-        return [audio.getAttribute("src"), data.getAttribute("src"),
-          ordinary.getAttribute("src"), r.status];
-      })).toEqual(["https://example.invalid/assets/tone.wav", "data:audio/wav;base64,",
-        "/other/tone.wav", 405]);
-      expect(await page.evaluate(() => (window as unknown as { assetRequests: string[] }).assetRequests)).toEqual([]);
+      expect(
+        await frame.evaluate(async () => {
+          const audio = new Audio("https://example.invalid/assets/tone.wav");
+          const data = new Audio("data:audio/wav;base64,");
+          const ordinary = new Audio("/other/tone.wav");
+          const r = await fetch("/assets/tone.wav", { method: "POST" });
+          return [
+            audio.getAttribute("src"),
+            data.getAttribute("src"),
+            ordinary.getAttribute("src"),
+            r.status,
+          ];
+        }),
+      ).toEqual([
+        "https://example.invalid/assets/tone.wav",
+        "data:audio/wav;base64,",
+        "/other/tone.wav",
+        405,
+      ]);
+      expect(
+        await page.evaluate(
+          () =>
+            (window as unknown as { assetRequests: string[] }).assetRequests,
+        ),
+      ).toEqual([]);
     });
   });
 
   it("ignores child-origin forged replies and times out when the parent does not respond", async () => {
-    await withFrame({}, "", async (frame) => {
-      expect(await frame.evaluate(async () => {
-        window.postMessage({ type: "proxyResponse", requestId: "fake", bytes: new ArrayBuffer(1) }, "*");
-        const r = await fetch("/assets/never");
-        return [r.status, r.ok];
-      })).toEqual([504, false]);
-    }, 75);
+    await withFrame(
+      {},
+      "",
+      async (frame) => {
+        expect(
+          await frame.evaluate(async () => {
+            window.postMessage(
+              {
+                type: "proxyResponse",
+                requestId: "fake",
+                bytes: new ArrayBuffer(1),
+              },
+              "*",
+            );
+            const r = await fetch("/assets/never");
+            return [r.status, r.ok];
+          }),
+        ).toEqual([504, false]);
+      },
+      75,
+    );
   });
 
   it("does not complete an aborted proxy XHR or overwrite a reused request", async () => {
-    await withFrame({
-      "/assets/slow": { bytes: [1], delay: 200 },
-      "/assets/fast": { bytes: [2] },
-    }, "", async (frame) => {
-      expect(await frame.evaluate(async () => {
-        const xhr = new XMLHttpRequest();
-        let loads = 0;
-        let aborts = 0;
-        xhr.onabort = () => aborts++;
-        xhr.open("GET", "/assets/slow");
-        xhr.responseType = "arraybuffer";
-        xhr.onload = () => loads++;
-        xhr.send();
-        xhr.abort();
-        xhr.open("GET", "/assets/fast");
-        xhr.send();
-        await new Promise(resolve => setTimeout(resolve, 300));
-        return [loads, aborts, Array.from(new Uint8Array(xhr.response))];
-      })).toEqual([1, 1, [2]]);
-    });
+    await withFrame(
+      {
+        "/assets/slow": { bytes: [1], delay: 200 },
+        "/assets/fast": { bytes: [2] },
+      },
+      "",
+      async (frame) => {
+        expect(
+          await frame.evaluate(async () => {
+            const xhr = new XMLHttpRequest();
+            let loads = 0;
+            let aborts = 0;
+            xhr.onabort = () => aborts++;
+            xhr.open("GET", "/assets/slow");
+            xhr.responseType = "arraybuffer";
+            xhr.onload = () => loads++;
+            xhr.send();
+            xhr.abort();
+            xhr.open("GET", "/assets/fast");
+            xhr.send();
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            return [loads, aborts, Array.from(new Uint8Array(xhr.response))];
+          }),
+        ).toEqual([1, 1, [2]]);
+      },
+    );
   });
 
   it("resolves runtime-injected media routes and dynamically inserted inert markup", async () => {
-    await withFrame({ "/assets/tone.wav": audioReply() },
+    await withFrame(
+      { "/assets/tone.wav": audioReply() },
       '<script>window.__magicSandboxProxyRoutes = [{paths:["/assets/*"],media:true}];</script>' +
-      '<audio id="runtime" data-magic-sandbox-src="/assets/tone.wav" preload="metadata"></audio>',
+        '<audio id="runtime" data-magic-sandbox-src="/assets/tone.wav" preload="metadata"></audio>',
       async (frame, page) => {
         await frame.evaluate(() => {
-          document.body.insertAdjacentHTML("beforeend",
-            '<audio id="dynamic" data-magic-sandbox-src="/assets/tone.wav" preload="metadata"></audio>');
+          document.body.insertAdjacentHTML(
+            "beforeend",
+            '<audio id="dynamic" data-magic-sandbox-src="/assets/tone.wav" preload="metadata"></audio>',
+          );
         });
-        await frame.waitForFunction(() =>
-          document.querySelectorAll("audio").length === 2 &&
-          Array.from(document.querySelectorAll("audio")).every(a => a.readyState >= 1));
-        expect(await frame.evaluate(() => Array.from(document.querySelectorAll("audio"))
-          .map(a => a.currentSrc.startsWith("blob:")))).toEqual([true, true]);
-        expect(await page.evaluate(() => (window as unknown as { assetRequests: string[] }).assetRequests))
-          .toEqual(["/assets/tone.wav", "/assets/tone.wav"]);
-      }, 1500, true);
+        await frame.waitForFunction(
+          () =>
+            document.querySelectorAll("audio").length === 2 &&
+            Array.from(document.querySelectorAll("audio")).every(
+              (a) => a.readyState >= 1,
+            ),
+        );
+        expect(
+          await frame.evaluate(() =>
+            Array.from(document.querySelectorAll("audio")).map((a) =>
+              a.currentSrc.startsWith("blob:"),
+            ),
+          ),
+        ).toEqual([true, true]);
+        expect(
+          await page.evaluate(
+            () =>
+              (window as unknown as { assetRequests: string[] }).assetRequests,
+          ),
+        ).toEqual(["/assets/tone.wav", "/assets/tone.wav"]);
+      },
+      1500,
+      true,
+    );
   });
 
   it("only rewrites matching static src attributes; preserves raw text and unrelated attributes", () => {
-    const html = magicSandbox({
-      "index.html": '<html><body><!-- <audio src="/assets/comment.wav"> -->' +
-        '<script>const s = \'<audio src="/assets/script.wav">\';</script>' +
-        '<audio title=\'src="/assets/title.wav"\' SRC="/assets/yes.wav"></audio>' +
-        '<video src=https://example.invalid/remote.mp4></video>' +
-        '<audio src="/data/ordinary.wav"></audio></body></html>',
-    }, { proxyRoutes: paths });
+    const html = magicSandbox(
+      {
+        "index.html":
+          '<html><body><!-- <audio src="/assets/comment.wav"> -->' +
+          "<script>const s = '<audio src=\"/assets/script.wav\">';</script>" +
+          '<audio title=\'src="/assets/title.wav"\' SRC="/assets/yes.wav"></audio>' +
+          "<video src=https://example.invalid/remote.mp4></video>" +
+          '<audio src="/data/ordinary.wav"></audio></body></html>',
+      },
+      { proxyRoutes: paths },
+    );
     expect(html).toContain('data-magic-sandbox-src="/assets/yes.wav"');
     expect(html).toContain('<!-- <audio src="/assets/comment.wav"> -->');
     expect(html).toContain('<audio src="/assets/script.wav">');
-    expect(html).toContain('title=\'src="/assets/title.wav"\'');
-    expect(html).toContain('src=https://example.invalid/remote.mp4');
+    expect(html).toContain("title='src=\"/assets/title.wav\"'");
+    expect(html).toContain("src=https://example.invalid/remote.mp4");
     expect(html).toContain('<audio src="/data/ordinary.wav">');
   });
 });
